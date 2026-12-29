@@ -1,4 +1,4 @@
-# 设计样例，数值用于说明配置语义，正式实验需先校准。
+# Illustrative values only. Calibrate the request rate and delay before running experiments.
 apiVersion: bench/v1alpha1
 application: checkout-demo
 seed: 42

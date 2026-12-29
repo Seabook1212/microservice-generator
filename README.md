@@ -1,37 +1,45 @@
 # Microservice Generator
 
-面向异常检测与根因定位实验的微服务代码生成器。给定一份应用规格，目标是生成一套能够独立构建、部署到 Kubernetes、通过 API 验证的微服务系统。
+Microservice Generator is a proposed tool for studying anomaly detection and root cause analysis (RCA) in microservice applications. Researchers will be able to specify a business workflow, vary the number of services and their dependencies, and generate an application they can build, deploy to Kubernetes, and test through an API.
 
-**当前阶段为设计评审。** 仓库提供架构、配置与验收样例，尚未实现生成器、业务服务或部署流程。首版生成 Python / FastAPI 后端，保留独立的 API 网关，前端与浏览器测试后置。
+**Project status** — This repository contains the [system design](docs/design.md), example specifications, and acceptance criteria. The generator, application services, and deployment workflow have yet to be implemented. The first release will use Python services built with FastAPI and a standalone [Envoy Proxy](docs/design.md#gateway-and-api-contracts) as the API gateway. A web frontend and browser tests are planned for a later release.
 
-## 从一个请求看系统
+## How a checkout request flows through the system
 
-以下是 [下单规格](examples/checkout.yaml) 描述的运行关系。实线表示业务请求，虚线表示数据访问。
+The [checkout specification](examples/checkout.yaml) defines three application services. Solid arrows represent HTTP requests. Dashed arrows represent database and cache access.
 
 ```mermaid
 flowchart LR
-    Client["API 测试或负载工具"] --> GW["Envoy 网关"]
-    GW -->|"创建或查询订单"| O["orders"]
-    GW -->|"查询商品"| C["catalog"]
-    O -->|"并行查价格"| C
-    O -->|"并行查库存"| I["inventory"]
+    Client["API tests or load generator"] --> GW["Envoy Proxy"]
+    GW -->|"Create or retrieve an order"| O["orders"]
+    GW -->|"Look up a product"| C["catalog"]
+    O -->|"Look up price"| C
+    O -->|"Check stock"| I["inventory"]
     C -.-> Cache[("Redis")]
-    C -.->|"未命中时读取"| DB[("PostgreSQL")]
-    O -.->|"读写订单"| DB
-    I -.->|"读取库存"| DB
+    C -.->|"Read on a cache miss"| DB[("PostgreSQL")]
+    O -.->|"Read and write orders"| DB
+    I -.->|"Read stock levels"| DB
 ```
 
-客户端向网关提交 `POST /api/orders`，请求体为 `{"id":"A01","sku":"P01","quantity":2}`。订单服务并行获取价格、检查库存。样例商品单价 2500 分，库存 10 件，应写入一条订单并返回 201。换一个订单号并把数量改为 11，应返回 409 且不写订单。
+A client sends `POST /api/orders` to the gateway with the following request body.
 
-## 如何调整应用
+```json
+{"id":"A01","sku":"P01","quantity":2}
+```
 
-- **组合业务流程**　在 [checkout.yaml](examples/checkout.yaml) 中定义操作、调用顺序、参数映射、条件分支、数据库和缓存。网关只开放声明过的接口。
-- **做拓扑对照**　对比 [chain.yaml](examples/chain.yaml) 和 [star.yaml](examples/star.yaml)。两份文件只改一个字段，同样的四项订单审核分别经过链式和星形调用。把 `serviceCount` 从 5 改为 3，规则总数保持不变。
-- **验收生成结果**　[checkout-test.yaml](examples/checkout-test.yaml) 给出四个手写用例。除响应外，还核对追踪中的调用次数、缓存行为与数据库状态。
-- **规划实验**　[checkout-run.yaml](examples/checkout-run.yaml) 描述一组正常与故障对照，复用同一应用构建和请求序列。
+The `orders` service looks up the price and checks stock in parallel. The sample data lists 10 units of product `P01` at 2,500 cents each. The service should store one order and return HTTP 201. A second request with a new order ID and a quantity of 11 should return HTTP 409 and leave the database unchanged.
 
-## 建议的第一步
+## Examples for review
 
-先让生成器的 `POST /v1/plan` 能从下单规格推导出 **3 个服务、3 条网关路由、2 条服务间调用边、1 个数据库和 1 个缓存**。再用同一份结果生成可编辑源码、部署清单和 API 测试。生成器退出后，业务应用仍应独立运行。
+| Research task | Specification | What to examine |
+| --- | --- | --- |
+| Define a business workflow | [Checkout](examples/checkout.yaml) | Operations, call order, argument mappings, conditions, and data access. The gateway exposes only the declared routes. |
+| Compare dependency topologies | [Chain](examples/chain.yaml) and [star](examples/star.yaml) | Only `topology.kind` differs. Both applications apply the same four order review rules. Reducing `serviceCount` from 5 to 3 redistributes those rules across fewer services. |
+| Verify application behavior | [Acceptance tests](examples/checkout-test.yaml) | Four independently written cases specify responses, call counts in traces, cache behavior, and database state. |
+| Design a controlled experiment | [Run plan](examples/checkout-run.yaml) | The control run and the fault injection run use the same application build and request sequence. |
 
-[查看完整设计、接口契约、生成物目录和验收标准](docs/design.md)
+## First implementation target
+
+For the checkout example, `POST /v1/plan` should identify **3 application services, 3 gateway routes, 2 inter-service call edges, 1 database, and 1 cache**. The generator will use that plan to produce editable source code, Kubernetes manifests, and API integration tests. The application must continue to run independently after the generator exits.
+
+The [system design](docs/design.md) describes the API contracts, generated files, experimental controls, and acceptance criteria.

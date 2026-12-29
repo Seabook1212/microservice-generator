@@ -1,56 +1,62 @@
-# 可配置微服务基准生成器 · 设计草案
+# Configurable Benchmark Generator for Executable Microservice Applications
 
-**评审范围**　先定义配置、生成物、运行行为和验收方法。当前仓库只包含设计与样例。首版用 HTTP API 完成所有交互，保留独立网关，前端与浏览器测试后置。
+**Design proposal** — This document defines the proposed configuration format, generated artifacts, runtime behavior, and acceptance criteria. The repository currently contains design documents and examples. The first release will support HTTP API interactions through a dedicated gateway. A web frontend and browser tests are planned for a later release.
 
-## 1. 要能回答的三个问题
+## 1. Design objectives
 
-1. 给出一份规格，能否生成可单独构建、修改、部署到 Kubernetes 的多个服务？
-2. 从网关发起一个请求，能否证明它实际调用了预期的服务，完成了指定的中间件操作？
-3. 更换服务数量或依赖关系之后，能否说明实验中还有哪些条件发生了变化？
+The design addresses three questions.
 
-为此区分三个对象。**应用规格**决定生成什么，**运行方案**决定如何施加负载与故障，**运行记录**保存真实发生的事件。相同的应用构建可以用于多轮正常和故障实验。
+1. Can a single specification produce multiple services that developers can edit, build, and deploy independently on Kubernetes?
+2. For a request sent through the gateway, what evidence shows that the application called the intended services and performed the specified middleware operations?
+3. When researchers vary the service count or dependency topology, how can they identify other experimental conditions that changed?
 
-## 2. 系统边界
+The design separates the **application specification**, which defines what to generate, from the **run plan**, which defines the workload and fault schedule. A **run record** captures what actually happened. This separation allows researchers to reuse one application build across multiple control and fault injection runs.
+
+## 2. System architecture and scope
 
 ```mermaid
 flowchart LR
-  subgraph Build["生成阶段"]
-    Spec["应用规格"] --> Check["结构与语义校验"]
-    Check --> Plan["展开后的服务、操作与调用图"]
-    Plan --> Emit["源码与配置生成"]
-    Emit --> Bundle["独立应用目录"]
+  subgraph Build["Generation"]
+    Spec["Application specification"] --> Check["Structural and semantic validation"]
+    Check --> Plan["Services, operations, and call graph"]
+    Plan --> Emit["Generate code and configuration"]
+    Emit --> Bundle["Standalone application directory"]
   end
-  subgraph Run["运行阶段"]
-    Bundle --> Deploy["构建镜像并部署至 Kubernetes"]
-    Clients["集成测试 / 负载工具"] --> GW["API 网关"]
-    Deploy -.部署.-> GW
-    Deploy -.部署.-> App["业务服务与中间件"]
+  subgraph Run["Execution"]
+    Bundle --> Deploy["Build images and deploy to Kubernetes"]
+    Clients["Integration tests and load generator"] --> GW["API gateway"]
+    Deploy -.->|"Deploy"| GW
+    Deploy -.->|"Deploy"| App["Application services and middleware"]
     GW --> App
-    GW --> Data["指标、日志与追踪"]
+    GW --> Data["Metrics, logs, and traces"]
     App --> Data
   end
-  Plan --> Verify["预期与实际对照"]
+  Plan --> Verify["Compare expected and observed behavior"]
   Data --> Verify
   Clients --> Verify
 ```
 
-| 模块 | 职责 | 边界 |
+| Component | Responsibilities | Scope |
 | --- | --- | --- |
-| 生成器 | 校验、展开拓扑、生成代码、网关配置、部署清单和测试 | 不需要集群权限，生成后可退出 |
-| 生成的应用 | 执行请求、真实网络调用、数据读写、遥测上报 | 自带依赖清单和构建文件，部署后不依赖生成器 |
-| 实验框架 | 部署、准备数据、控制流量、注入和撤销故障、采集及归档 | 可以独立演进，故障控制接口不暴露在业务网关上 |
-| 评估程序 | 从采集结果计算异常检测与定位效果 | 不参与业务请求的处理 |
+| Generator | Validate the specification, expand the topology, and generate code, gateway configuration, manifests, and tests | Requires no cluster access and can exit once generation finishes |
+| Generated application | Handle requests, make network calls, read and write data, and emit telemetry | Includes its own dependency and build files and runs independently of the generator |
+| Benchmark framework | Deploy the application, prepare data, control traffic, inject and remove faults, and collect and archive results | Can evolve independently. The application gateway exposes no fault injection controls. |
+| Evaluation software | Measure anomaly detection and fault localization performance from the collected data | Operates outside the application request path |
 
-**服务数**只统计独立的业务服务。网关、中间件、遥测组件和负载工具单独列出。一个服务部署三个副本仍计为一个服务，同时记录实际 Pod 数。服务调用图只含业务服务间的边，网关入口和中间件依赖另存，完整追踪保留这两类信息。
+**Service count** includes only distinct application services. A service with three replicas counts as one service. The run record also reports the actual Pod count and lists the gateway, middleware, telemetry components, and load generator separately.
 
-## 3. 用一次下单定义第一版
+The service call graph contains only edges between application services. The framework records gateway routes and middleware dependencies separately and retains both in the full traces.
 
-[完整应用规格](../examples/checkout.yaml) 定义三个独立的 Python / FastAPI 服务、一个 PostgreSQL 实例和一个 Redis 实例。订单、商品和库存各自拥有表和访问权限。第一版只做库存校验与订单记录，不做扣减、支付或跨服务事务。这样失败路径和写入次数容易检验。
+## 3. Reference application for the first release
+
+The [checkout specification](../examples/checkout.yaml) defines three Python services built with FastAPI, one PostgreSQL instance, and one Redis instance. The `orders`, `catalog`, and `inventory` services each own a table and have separate access privileges.
+
+The first release checks stock and records orders. Inventory deductions, payments, and cross-service transactions are outside its scope. This limits the number of writes and makes failure paths easier to verify.
 
 ```mermaid
 sequenceDiagram
-    participant T as API 客户端
-    participant G as API 网关
+    participant T as API client
+    participant G as API gateway
     participant O as orders
     participant C as catalog
     participant I as inventory
@@ -58,39 +64,45 @@ sequenceDiagram
     participant D as PostgreSQL
     T->>G: POST /api/orders
     G->>O: POST /api/orders
-    par 读取价格
+    par Look up the price
         O->>C: lookup(sku)
         C->>R: GET checkout-demo:products:P01
-        opt 缓存未命中
+        opt Cache miss
             C->>D: SELECT products
             C->>R: SET + TTL
         end
         C-->>O: unitCents
-    and 检查库存
+    and Check stock
         O->>I: check(sku, quantity)
         I->>D: SELECT stock
         I-->>O: available
     end
-    alt 库存足够
+    alt Sufficient stock
         O->>D: INSERT orders
-        O-->>G: 201 + 订单
-    else 库存不足
+        O-->>G: 201 and the stored order
+    else Insufficient stock
         O-->>G: 409 OUT_OF_STOCK
     end
-    G-->>T: 状态码与 JSON
+    G-->>T: HTTP status and JSON body
 ```
 
-### 网关与 API 契约
+### Gateway and API contracts
 
-建议生成独立 **Envoy** Deployment、Service 和静态路由配置。只有网关接受外部业务流量。依据方法和路径模板匹配白名单，保留原请求路径和请求体，转发给目标服务生成的 FastAPI 路由。路径变量整段匹配，未知路径返回 404。网关负责超时、请求标识、访问日志和追踪上下文传播，业务分支由服务处理。
+The first release will use **Envoy Proxy** as a standalone API gateway. The generator will produce a Kubernetes Deployment, a Service, and a ConfigMap containing the static `envoy.yaml` configuration. This design requires no Envoy Gateway controller or service mesh.
 
-| 外部接口 | 目标操作 | 请求与结果 |
+The gateway is the sole entry point for external application traffic. It matches the HTTP method and path against the declared routes, then forwards the original path and request body to the target FastAPI handler. Each path variable matches one complete segment. Unknown paths return HTTP 404.
+
+The gateway manages timeouts, request IDs, access logs, and trace context propagation. Application services implement the business rules.
+
+The optional `gateway.type` field selects the gateway implementation. It defaults to `envoy`, the only supported value in the first release. The generator will reject unsupported values during validation. Each gateway renderer will translate the same `gateway.routes` entries into its own configuration and deployment files. Future renderers must pass the same routing and trace propagation tests without changes to the application services.
+
+| External endpoint | Target operation | Request and response |
 | --- | --- | --- |
-| `POST /api/orders` | `orders.create` | 提交订单号、商品编号和数量，成功返回 201 及持久化订单 |
-| `GET /api/orders/{id}` | `orders.get` | 返回 200 及订单，缺失时返回 404 |
-| `GET /api/products/{sku}` | `catalog.lookup` | 返回 200、商品编号和单价，商品不存在时返回 404 |
+| `POST /api/orders` | `orders.create` | Accepts an order ID, product identifier (SKU), and quantity. Returns 201 and the stored order on success. |
+| `GET /api/orders/{id}` | `orders.get` | Returns 200 and the order, or 404 if the order does not exist. |
+| `GET /api/products/{sku}` | `catalog.lookup` | Returns 200 with the SKU and unit price, or 404 if the product does not exist. |
 
-请求示例与成功结果如下。金额统一用整数分表示。
+The following request creates an order for two units of product `P01`. All monetary amounts are expressed in whole cents.
 
 ```http
 POST /api/orders HTTP/1.1
@@ -99,136 +111,161 @@ Content-Type: application/json
 {"id":"A01","sku":"P01","quantity":2}
 ```
 
+On success, the service returns HTTP 201 with the stored order.
+
 ```json
 {"id":"A01","sku":"P01","quantity":2,"unitCents":2500}
 ```
 
-- 外部 GET 从路径绑定输入，POST 用 JSON。内部调用统一生成 `POST /internal/v1/{operation}`，通过 Kubernetes Service 名寻址。例如订单服务请求 `http://catalog:8000/internal/v1/lookup`。外部与内部路由复用同一业务函数。网关不发布内部路由、探针或指标接口。
-- 订单号与商品编号不能为空，下单数量必须为正整数。校验失败返回 422，重复订单号返回 409，缺货返回 409，错误体使用 `{"code":"OUT_OF_STOCK"}` 等稳定错误码。依赖连接失败返回 502，超时返回 504，无成功结果时不能继续插入订单。
-- 默认不重试，防止额外调用或重复写入。请求总预算由 `timeoutMs` 给出，下游继承剩余预算，网关另留传输余量。并行组等待所有分支完成或到达截止时间，按配置顺序确定首个错误。写入超时后用订单号查询确认状态。
-- 一个服务一个独立进程入口与镜像。集群内服务用 ClusterIP，测试工具也通过网关发请求。按拓扑生成网络策略，限制可访问的源与端口，给探针、DNS 及遥测保留必要通道。实验环境默认只通过集群内部或端口转发访问网关。
+### Request handling and deployment
 
-## 4. 配置如何变成代码
+- **Routing.** External GET requests supply inputs through path parameters. POST requests use JSON bodies. Internal calls use `POST /internal/v1/{operation}` and address services by their Kubernetes Service names. For example, `orders` calls `http://catalog:8000/internal/v1/lookup`. External and internal handlers share the same business function. The gateway excludes internal routes, health probes, and metrics endpoints.
+- **Validation and errors.** Order IDs and SKUs must be nonempty, and quantities must be positive integers. Invalid inputs return 422. Duplicate order IDs and insufficient stock both return 409 with distinct, stable error codes such as `{"code":"OUT_OF_STOCK"}`. A failed connection to a dependency returns 502, and a timeout returns 504. The service must obtain successful results from both dependencies before inserting an order.
+- **Deadlines and retries.** Retries are disabled by default to avoid extra calls and duplicate writes. The request has a total time budget of `timeoutMs`. Each downstream call inherits the remaining budget, and the gateway allows additional time for transport. A parallel group waits for all branches to finish or for the deadline to expire. If multiple branches fail, their order in the specification determines which error to report. After a write timeout, clients can query the order ID to check whether the write succeeded.
+- **Deployment and access.** Each service has its own process entry point and container image. Internal services use ClusterIP. Test clients access the application through the gateway. Network policies derived from the topology restrict sources and ports while allowing health probes, DNS, and telemetry traffic. By default, the experimental gateway is accessible from within the cluster or through port forwarding.
 
-### 两种输入，共用一套生成逻辑
+## 4. From specification to source code
 
-**显式模式**使用 `services`。服务数由条目数计算。每个操作声明输入、按顺序执行的步骤和结果。依赖从 `call` 与中间件操作提取，避免另写一份可能不一致的边列表。服务可覆盖默认语言和副本数，第一版仅接受 `python-fastapi`。
+### Two ways to specify an application
 
-**拓扑模式**使用 `topology`。声明业务预设、服务数、调用形式和业务参数，先展开为可编辑的显式规格。两种模式互斥。展开结果与手写规格进入同一个校验器，修改展开结果即可做局部调整。首个预设见第 5 节。
+An application specification uses either `services` or `topology`. Both forms share the same validation and generation process.
 
-| 配置元素 | 生成行为 | 生成前检查 |
+**Explicit mode** uses `services`. The number of entries determines the service count. Each operation declares its inputs, an ordered sequence of steps, and a result. The generator derives dependencies from `call` steps and middleware operations, so authors do not need to maintain a separate edge list. Individual services can override the default language and replica count. The first release accepts only `python-fastapi` as the implementation option.
+
+**Topology mode** uses `topology`. Authors choose a workflow preset, service count, call pattern, and business parameters. The generator expands these settings into an editable explicit specification and applies the same validator used for handwritten specifications. Authors can edit the expanded specification to adjust individual services. Section 5 describes the first preset.
+
+| Specification element | Generated behavior | Validation before generation |
 | --- | --- | --- |
-| `input`、`result` | Pydantic 请求和响应模型、OpenAPI 契约 | 只允许已声明字段和类型，结果类型由表达式推导 |
-| `call`、`args`、`as` | 生成有类型的异步 HTTP 客户端，将结果绑定到局部名称 | 目标存在，实参与形参一致，别名唯一 |
-| `parallel` | 同时执行独立调用，汇合后使用结果 | 组内任务只能读组前已有变量 |
-| `require` | 布尔条件不满足时终止并返回指定错误 | 条件是布尔值，错误码有明确映射 |
-| `selectOne`、`insert` | 生成参数化 SQL、连接池调用和事务边界 | 所有者、主键、列名及字段类型匹配 |
-| `cachedSelect` | 查 Redis，未命中时读库并按 TTL 回填 | 缓存类型正确，TTL 为正，键含应用和表前缀 |
-| `tables` | 建表脚本、主键约束、初始化数据和服务专属访问权限 | 主键存在，种子数据唯一且符合表结构 |
+| `input`, `result` | Pydantic request and response models and OpenAPI contracts | Check declared fields and types. Infer result types from expressions. |
+| `call`, `args`, `as` | A typed asynchronous HTTP client that binds the response to a local name | Check that the target exists, arguments match its parameters, and aliases are unique. |
+| `parallel` | Independent calls execute concurrently. Their results become available when the group completes. | Each branch can read only variables defined before the group. |
+| `require` | A failed condition stops execution and returns the specified error. | The condition must be Boolean and the error code must have an explicit mapping. |
+| `selectOne`, `insert` | Parameterized SQL, connection pool access, and transaction boundaries | Verify table ownership, primary keys, column names, and field types. |
+| `cachedSelect` | Read from Redis. On a miss, query the database and cache the result with a time to live (TTL). | Verify the cache type, a positive TTL, and a key prefix containing the application and table names. |
+| `tables` | Table creation scripts, primary key constraints, seed data, and service-specific access privileges | Verify that primary keys exist and seed rows conform to the schema and satisfy uniqueness constraints. |
 
-路由的 `successStatus` 默认为 200，由生成的 HTTP 处理函数设置。测试中的 `calls` 按 `调用方操作->被调方操作` 标识，`operations` 按 `服务.表名或缓存类型.动作` 记录。以 `orders.orders.insert` 为例，第一个 orders 是服务，第二个是表。缓存命中与未命中均指一次真实 GET 的结果。
+The generated HTTP handler sets the route's `successStatus`, which defaults to 200. Test cases identify calls as `caller.operation->callee.operation` in `calls`. Entries in `operations` follow the format `service.tableOrCacheType.action`. For example, in `orders.orders.insert`, the first `orders` identifies the service and the second identifies the table. A cache hit or miss records the outcome of an actual Redis GET.
 
-字段表达式限于引用与预定义操作，如 `gte`、`between`、`oneOf`、`and`。业务预设可声明输入字段的约束和错误映射，展开后将其写入显式规格。配置中不执行任意 Python、SQL 或模板代码。模板展开的是普通 Python 源码，开发人员可以直接修改路由、业务函数和数据访问层。
+Field expressions support references and predefined operators such as `gte`, `between`, `oneOf`, and `and`. A workflow preset can supply input constraints and error mappings, which become part of the expanded specification. The generator does not execute arbitrary Python, SQL, or template code supplied in a specification. It renders ordinary Python source files so developers can edit routes, business functions, and data access code directly.
 
-### 生成顺序
+### Generation process
 
-1. 用 YAML 安全解析和 Pydantic 校验版本、枚举、名称、数值范围，拒绝重复键与未知字段。
-2. 展开默认值和预设，建立操作符号表，解析每个调用及其参数，验证路由唯一且无歧义。每条业务操作必须能从至少一个网关入口到达。
-3. 分别构建操作图、服务图和中间件访问列表。首版只接受无环同步服务图。报告精确到配置路径，例如 `services.orders.operations.create.steps[0].parallel[1].call` 指向未知操作。
-4. 按依赖顺序推导输出类型，生成统一的中间表示，包含服务、API、步骤、表、部署参数和稳定的操作标识。由同一份表示生成各类文件。
-5. 生成前检查模板能力，生成后检查模块可导入、OpenAPI 与网关路由一致、清单引用有效。输出到新目录，默认拒绝覆盖已有项目。保存规范化配置、生成器版本、模板版本和文件摘要，时间戳等运行信息单独记录。
+1. Parse YAML using a safe loader. Use Pydantic to validate versions, enumerated values, names, and numeric ranges. Reject duplicate keys and unknown fields.
+2. Expand defaults and presets. Build a symbol table for operations, resolve calls and arguments, and check that gateway routes are unique and unambiguous. Every business operation must be reachable from at least one gateway route.
+3. Build the operation graph, the service call graph, and the list of middleware operations separately. The first release supports synchronous calls in acyclic service graphs. Report errors at the exact configuration path. For example, `services.orders.operations.create.steps[0].parallel[1].call` could refer to an unknown operation.
+4. Infer output types in dependency order. Create a common intermediate representation containing services, APIs, steps, tables, deployment parameters, and stable operation identifiers. Use it to generate all artifacts.
+5. Check template support before generation. After generation, verify that modules can be imported, OpenAPI contracts agree with gateway routes, and manifest references resolve. Write to a new directory and refuse to overwrite existing projects by default. Save the normalized specification, generator and template versions, and file digests. Record timestamps and other run metadata separately.
 
-实现建议为 Python + Pydantic + Jinja2，图校验使用 Python 标准库或 NetworkX。生成服务采用 FastAPI、HTTPX 异步客户端、异步 PostgreSQL 与 Redis 驱动。第二种语言通过新增渲染器接入，以相同 HTTP 契约及行为测试验收。
+The proposed implementation uses Python, Pydantic, and Jinja2. Graph validation can use the Python standard library or NetworkX. Generated services use FastAPI, the HTTPX asynchronous client, and asynchronous PostgreSQL and Redis drivers. Supporting another language will require a new renderer that passes the same HTTP contract and behavior tests.
 
-## 5. 怎样只改拓扑就能做对照
+## 5. Controlled comparison of dependency topologies
 
-[链式规格](../examples/chain.yaml) 与 [星形规格](../examples/star.yaml) 只差 `topology.kind`。入口均为 `POST /api/orders/review`。同一个订单依次检查数量、价格、配送区域和支付方式。此预设独立于前面的持久化下单应用，专门用于隔离拓扑变量。
+The [chain specification](../examples/chain.yaml) and [star specification](../examples/star.yaml) differ only in `topology.kind`. Both expose `POST /api/orders/review` and check the same order for quantity, unit price, shipping region, and payment method, in that order. This preset isolates the topology comparison from the database writes in the checkout application.
 
-| 参数 | 链式 chain | 星形 star |
+| Property | Chain | Star |
 | --- | --- | --- |
-| 业务服务数 | 5 | 5 |
-| 服务间调用 | review → check-01 → check-02 → check-03 → check-04 | review 依次调用 check-01、02、03、04 |
-| 每请求内部调用数 | 4 | 4 |
-| 最长服务间路径 | 4 条边 | 1 条边 |
-| 调用调度 | 串行 | 串行，另开实验才改为并行 |
+| Application services | 5 | 5 |
+| Call pattern | review → check-01 → check-02 → check-03 → check-04 | review calls check-01, check-02, check-03, and check-04 directly, in sequence |
+| Internal calls per request | 4 | 4 |
+| Longest path between services | 4 edges | 1 edge |
+| Scheduling | Sequential | Sequential. Parallel execution would be a separate experiment. |
 
-- 输入为 `{"quantity":2,"unitCents":2500,"region":"TH","method":"card"}` 时，两者都应返回 `200 {"approved":true}`。把数量改成 11 时，两者都返回 `200 {"approved":false}`。此接口返回审核结论，不创建订单。
-- 每个内部调用携带同一份订单，响应均只含一个布尔结果。链式逐级合并，星形由入口合并。业务拒绝也要跑完所有检查，不能短路。技术故障另行计数。
-- 设规则数为 M，服务数为 N，要求 `2 ≤ N ≤ M + 1`。入口占一个服务，剩余 N−1 个服务按原顺序均分连续的规则，余数依次分给前面的服务。将 N 改为 3 时，每个校验服务执行两条规则，业务规则总量保持不变。更大规模应先准备足够的规则，并在整个对照组复用。禁止填充不可达的空服务。
-- 记录硬件、资源限额、副本、镜像摘要、请求序列、流量、超时与采样率。分别报告入口吞吐、每个服务的流量和实际内部请求数。星形入口承担更多客户端调用，服务数变化也会改变通信量，分析时要报告这些变化。
+### Expected behavior
 
-## 6. 如何使用生成器
+Both topologies should return `200 {"approved":true}` for the following order.
 
-建议为生成器提供单独的 FastAPI 接口。调用者提交 JSON 规格，或在本地将等价 YAML 读入同一个 Python 核心库。生成器的管理 API 与生成后应用的业务 API 生命周期独立。
+```json
+{"quantity":2,"unitCents":2500,"region":"TH","method":"card"}
+```
 
-| 管理接口 | 成功结果 |
+Changing the quantity to 11 should produce `200 {"approved":false}` in both applications. The endpoint returns a review decision without creating an order.
+
+Every internal call carries the same order and returns a single Boolean result. In the chain, each service combines its result with the downstream result. In the star, the entry service combines all results. All checks must run even when an earlier rule rejects the order. The framework records technical failures separately from business decisions.
+
+### Varying the service count
+
+For *M* rules and *N* services, the preset requires `2 ≤ N ≤ M + 1`. One service handles incoming requests. The generator divides the rules into contiguous groups across the remaining *N* − 1 services, preserving their order. It distributes any remainder by assigning one extra rule to each of the first few services.
+
+With four rules and three services, each of the two checking services evaluates two rules. The total number of rules stays constant. Larger experiments require enough rules for the largest application in the comparison. All configurations must reuse the same rules. Unreachable placeholder services are excluded.
+
+Record hardware, resource limits, replica counts, image digests, request sequence, traffic rate, timeouts, and sampling rate. Report entry-point throughput, per-service traffic, and observed internal request counts separately. In the star topology, the entry service makes more outbound calls. Changing the service count can also change communication volume. The analysis should account for both effects.
+
+## 6. Generator API and output
+
+The proposed generator exposes a dedicated FastAPI management API. Clients submit a JSON specification. Local tools can load equivalent YAML through the same Python library. The management API and the generated application's business API have independent lifecycles.
+
+| Management endpoint | Behavior |
 | --- | --- |
-| `POST /v1/validate` | 返回服务数、路由数和警告，非法输入返回 422 及字段路径 |
-| `POST /v1/plan` | 返回展开后的规格、预计调用边、中间件操作和网关路由，可先审阅 |
-| `POST /v1/generate` | 重新校验同一份规格，返回含源码及部署文件的 ZIP |
+| `POST /v1/validate` | Returns service and route counts and any warnings. Invalid input returns 422 with the relevant field paths. |
+| `POST /v1/plan` | Returns the expanded specification, expected call edges, middleware operations, and gateway routes for review. |
+| `POST /v1/generate` | Revalidates the specification and returns a ZIP archive containing source code and deployment files. |
 
-生成请求只能指定允许的配置选项，不能传入宿主机输出路径。服务端使用隔离的临时目录并限制规模、嵌套深度和输出体积。镜像构建和集群部署由独立的实验流程触发。
+Generation requests accept only supported configuration options. Clients cannot specify output paths on the host. The server uses isolated temporary directories and limits application size, nesting depth, and output volume. A separate experiment workflow handles image builds and cluster deployment.
 
-以 checkout-demo 为例，预期压缩包包含以下内容。
+The proposed archive for `checkout-demo` has the following structure.
 
 ```text
 checkout-demo/
-  spec/                 # 原始规格、展开规格、预期依赖图与版本记录
+  spec/                 # Original and expanded specifications, expected graph, versions
   services/
-    orders/             # app/ 下含路由、模型、业务函数、客户端、数据访问和遥测
-    catalog/            # 每个服务独立带 Dockerfile、依赖锁和测试
+    orders/             # app/ contains routes, models, business logic, clients, data access, telemetry
+    catalog/            # Each service has its own Dockerfile, dependency lockfile, and tests
     inventory/
-  gateway/envoy.yaml    # 网关路由、上游服务、超时和追踪配置
-  contracts/            # 外部 OpenAPI 及各服务内部契约
-  database/             # 建表、访问权限与种子数据
-  deploy/k8s/           # 基础清单、网络策略、配置与实验环境覆盖项
-  telemetry/            # 采集配置和资源属性映射
-  tests/                # pytest API 用例、预期调用和数据断言
-  workloads/            # 从外部 API 生成的负载脚本与数据集
-  README.md             # 独立构建、部署、验证、清理方法
+  gateway/envoy.yaml    # Routes, upstream services, timeouts, and tracing
+  contracts/            # External OpenAPI contract and internal service contracts
+  database/             # Table definitions, privileges, and seed data
+  deploy/k8s/           # Base manifests, network policies, configuration, and environment overrides
+  telemetry/            # Collection settings and resource attribute mappings
+  tests/                # pytest API cases, expected calls, and data assertions
+  workloads/            # Load scripts and datasets derived from the external API
+  README.md             # Independent build, deployment, verification, and cleanup instructions
 ```
 
-Kubernetes 清单至少包含每个服务与网关的 Deployment、Service、就绪和存活探针、资源请求与限制，以及实验用数据库、缓存和初始化 Job。密码通过 Secret 引用注入。镜像仓库、命名空间和实验资源预算从部署参数传入。同一版本的生成物可部署到不同实验环境。
+For each application service and the gateway, the Kubernetes manifests include a Deployment, a Service, readiness and liveness probes, and resource requests and limits. The manifests also define the experimental database, cache, and initialization Job. Passwords are supplied through Kubernetes Secret references. Deployment parameters specify the image registry, namespace, and resource budget so that researchers can deploy the same artifacts in different environments.
 
-## 7. 验收与实验数据
+## 7. Acceptance criteria and experimental data
 
-### 先证明应用执行正确
+### Verifying application behavior
 
-[手写验收样例](../examples/checkout-test.yaml) 用来核对未来生成的测试。保留独立编写的样例可以发现生成器与生成测试同时误解配置的问题。
+The [handwritten acceptance cases](../examples/checkout-test.yaml) provide an independent reference for the generated tests. They can reveal a shared error if the generator and its tests both interpret the specification incorrectly.
 
-| 用例 | 必须看到的现象 | 哪些结果应判失败 |
+| Case | Required evidence | Example failure |
 | --- | --- | --- |
-| 冷缓存下单 | 两个下游服务被调用，商品查库并回填，库存查库，订单落库一次 | 只返回 201、没有真实插入，或缺少任意分支 |
-| 订单回读 | 按 A01 读出相同订单 | 返回了硬编码对象或查错主键 |
-| 热缓存商品查询 | 在 TTL 内命中 Redis，无商品查库 | 命中后仍然查库 |
-| 库存不足 | A02 返回 409，两个分支均完成，库中无 A02 | 写入订单后才报错 |
+| Create an order with a cold cache | Both downstream calls complete. The catalog service reads the product from the database and populates Redis. The inventory service reads stock. The order is inserted exactly once. | The endpoint returns 201 without inserting a row, or either downstream call is missing. |
+| Retrieve the order | A lookup by primary key `A01` returns the stored order. | The service returns a hardcoded object or queries the wrong key. |
+| Look up a product with a warm cache | Redis returns the product before the TTL expires. No product database query occurs. | The service still queries the database after a cache hit. |
+| Reject an order for insufficient stock | Both branches complete. The request for `A02` returns 409 and no row exists for `A02`. | The service writes the order before returning an error. |
 
-测试串行执行。前 3 个用例共享一次隔离环境，最后一个重新准备数据。清理只针对当前测试的数据库和缓存命名空间。针对写操作，除追踪外还用独立只读连接核对数据库，针对缓存检查实际键值与 TTL。额外生成非法参数、未知路径、内部路径拒绝访问和下游超时用例。
+Run the cases sequentially. The first three share an isolated environment. Reset the test data before the final case. Limit cleanup to the database and cache namespace assigned to the current test. Verify writes through a separate read-only database connection as well as through traces. Inspect the actual cache keys, values, and TTLs. Generate additional cases for invalid inputs, unknown paths, denied access to internal routes, and downstream timeouts.
 
-**判定规则**
+### Evaluating the evidence
 
-1. 验证阶段启用全量追踪。客户端得到响应中的请求 ID，用网关日志关联 trace ID，等待有上限的采集刷新时间。从客户端与服务端跨度的父子关系还原调用，匹配的一对跨度只计一次。
-2. 按请求对比预期和实际的操作调用、次数与中间件动作。并行分支允许乱序，要求两个分支都在写入前完成。多余调用、重复写入或证据缺失均不能通过。区分“遥测不完整”和“业务行为错误”。
-3. 测试集分别报告路由覆盖率、服务调用边覆盖率和中间件操作覆盖率，分母为规格中声明的对应项目数。空分母标为不适用。首版样例要求全部覆盖，同时每个请求的响应和状态断言通过。负载阶段单独报告实测覆盖，不能沿用验收覆盖率。
-4. 保存设计图、验证阶段实测图和正式负载按窗口构建的实测图。训练或在线评估使用哪张图须按实验协议指定，不能把预期图冒充实测图。
+1. **Reconstruct calls.** Capture all traces during validation. Use the request ID returned to the client to find the trace ID in the gateway logs. Allow a bounded interval for telemetry export. Reconstruct calls from parent–child relationships between client and server spans. Count each matched pair once.
+2. **Check each request.** Compare expected and observed operations, call counts, and middleware actions. Parallel branches can finish in either order, but both must finish before the order is written. Extra calls, duplicate writes, or missing evidence prevent a pass. Report incomplete telemetry separately from incorrect application behavior.
+3. **Measure coverage.** Report gateway route coverage, inter-service edge coverage, and middleware operation coverage separately. For each measure, divide the number of distinct declared items observed by the total number declared in the specification. Mark a measure as inapplicable when its denominator is zero. The first release requires full coverage of the reference example and passing response and state assertions for every request. Measure coverage again during the workload runs.
+4. **Preserve graph provenance.** Save the expected graph from the specification, the observed validation graph, and the graphs reconstructed for each time window of the experimental workload. The experiment protocol must identify which graph is used for training or online evaluation. Only graphs reconstructed from observations qualify as measured runtime graphs.
 
-### 再进行正常与故障实验
+### Control and fault injection runs
 
-[运行方案样例](../examples/checkout-run.yaml) 描述两轮各 210 秒的对照实验。先用固定种子生成一次请求计划，再在两轮中重放。每秒调度 10 个请求，每轮共 2,100 个，预热的 300 个请求单独统计。`weight` 是选取路由的相对权重，`{sequence}` 取本轮请求序号。每轮在隔离环境中重建相同初态。第二轮仅在第 90 至 150 秒期间，对一个库存 Pod 发往订单服务的响应流量施加延迟。样例中的速率和延迟是待校准参数，实际标签使用验证过的生效区间。
+The [example run plan](../examples/checkout-run.yaml) defines two runs of 210 seconds each. Generate a request schedule once with a fixed seed and replay it in both runs. At 10 scheduled requests per second, each run contains 2,100 requests. Report the 300 warm-up requests separately. The `weight` field controls the relative probability of selecting a route, and `{sequence}` denotes the request number within the run.
 
-此方案测试库存路径的延迟传播。只有一个商品编号且持续访问，缓存以命中为主。若要研究数据库压力，需另设多商品、可控命中率的负载，并单独报告命中率。
+Restore the same initial state in an isolated environment before each run. In the second run, introduce a delay on response traffic from one `inventory` Pod to the `orders` service from 90 to 150 seconds after the start of the run. The example request rate and delay require calibration. Ground-truth labels use the verified interval during which the fault was active.
 
-- **指标**收集请求数、错误数、延迟直方图、各 Pod 的 CPU 和内存等。指标标签用稳定的服务名、路由模板和状态类别，避免请求 ID、订单号和 trace ID。
-- **日志与追踪**使用结构化 JSON 日志和 OpenTelemetry，传播 W3C Trace Context。网关、HTTP 客户端和服务端、数据库与缓存均记录跨度，区分缓存命中与未命中。按 UTC 时间、集群、命名空间、服务名和 Pod UID 对齐三类数据。
-- **运行流程**按部署就绪、验收、重置、预热、正常基线、故障、恢复、归档执行。正常对照组使用同样的时长和请求计划，跳过注入。固定请求到达率、种子、路由比例、缓存初态和订单 ID 序列，检查实际发送率及丢弃量。预热和验证数据单独标识。
-- **标签**每轮关联 run ID、应用规格摘要和镜像摘要。故障记录另存发起故障的服务、目标 Pod 名及 UID、故障类型、计划时间、实测生效和恢复时间、验证证据。未确认生效的注入不得作为有效故障样本，Pod 重建要保留身份变化。标签不进入模型输入或业务响应。
-- **故障范围**先做单个库存 Pod 的网络延迟，观察订单服务和网关上的传播。后续再覆盖资源争用、服务退出、运行时异常和存储故障。故障工具只作用于隔离的实验命名空间，并在退出时清理。
+This experiment examines how latency propagates along the inventory request path. Repeated requests for a single SKU should produce mostly cache hits. A study of database load would require a separate workload with multiple SKUs and a controlled cache hit rate. Report the observed hit rate for that workload.
 
-## 8. 建议的交付顺序
+### Telemetry and ground-truth labels
 
-| 阶段 | 完成条件 |
+- **Metrics.** Collect request counts, error counts, latency histograms, and per-Pod CPU and memory usage. Use stable service names, route templates, and status classes as metric labels. Exclude request IDs, order IDs, and trace IDs.
+- **Logs and traces.** Emit structured JSON logs, instrument services with OpenTelemetry, and propagate W3C Trace Context. Record spans for the gateway, HTTP clients and servers, database operations, and cache operations. Distinguish cache hits from misses. Align metrics, logs, and traces by UTC timestamp, cluster, namespace, service name, and Pod UID.
+- **Run procedure.** Wait for deployment readiness, run acceptance tests, reset the environment, warm up the application, measure the baseline, apply the fault, observe recovery, and archive the results. The control run follows the same schedule and duration without fault injection. Hold the request arrival rate, seed, route mix, initial cache state, and order ID sequence constant. Check the actual request rate and number of dropped requests. Mark validation and warm-up data separately.
+- **Ground truth.** Associate each run ID with the application specification digest and image digests. Store the initiating service, target Pod name and UID, fault type, scheduled times, observed onset and recovery times, and verification evidence in a separate fault record. Exclude unverified injections from the set of valid fault cases. Track identity changes when Kubernetes replaces a Pod. Keep labels out of model inputs and application responses.
+- **Fault scope.** Begin with network delay on one inventory Pod and observe its effects on the order service and gateway. Later experiments can cover resource contention, service termination, runtime exceptions, and storage faults. Restrict fault injection tools to the isolated experiment namespace and remove all injected faults on exit.
+
+## 8. Proposed milestones
+
+| Milestone | Completion criteria |
 | --- | --- |
-| M1 最小可运行版本 | 通过生成器 API 生成三个 FastAPI 服务、网关、数据库、缓存、Kubernetes 清单、遥测和 API 测试。从空环境部署，四个手写用例与生成测试全部通过 |
-| M2 可控拓扑 | 同一套订单审核规则生成链式和星形两套应用，比较 N=3 和 N=5，核对业务输出、边与调用次数 |
-| M3 实验接入 | 自动执行同负载正常与故障两轮，导出可对齐的指标、日志、追踪和独立故障标签 |
-| 后续扩展 | 追加消息代理、异步发布和消费、更多语言与拓扑。异步流程需要消息关联 ID、最终状态断言和等待截止时间。前端及浏览器测试单独规划 |
+| M1 — Executable checkout application | Use the generator API to produce three FastAPI services, a gateway, a database, a cache, Kubernetes manifests, telemetry instrumentation, and API tests. Deploy in a clean environment and pass all four handwritten cases and the generated tests. |
+| M2 — Configurable topology | Generate chain and star applications using the same order review rules. Compare three and five services in each topology. Verify business outcomes, observed edges, and call counts. |
+| M3 — Benchmark integration | Automate paired control and fault injection runs under the same workload. Export metrics, logs, and traces that can be aligned in time, together with separate ground-truth labels. |
+| Future extensions | Add message brokers, asynchronous publishing and consumption, more implementation languages, and additional topologies. Asynchronous workflows require message correlation IDs, assertions about final state, and bounded waits. Plan the frontend and browser tests separately. |
