@@ -1,0 +1,31 @@
+# 设计样例，数值用于说明配置语义，正式实验需先校准。
+apiVersion: bench/v1alpha1
+application: checkout-demo
+seed: 42
+prepare: [resetFixtures, clearAppCache]
+traffic:
+  ratePerSecond: 10
+  mode: open
+  requests:
+    - weight: 80
+      route: "POST /api/orders"
+      body: {id: "O-{sequence}", sku: P01, quantity: 2}
+    - weight: 20
+      route: "GET /api/products/P01"
+phases:
+  - {name: warmup, seconds: 30}
+  - {name: baseline, seconds: 60}
+  - {name: intervention, seconds: 60}
+  - {name: recovery, seconds: 60}
+variants:
+  - name: normal
+    fault: null
+  - name: inventory-delay
+    fault:
+      phase: intervention
+      type: network-delay
+      service: inventory
+      podCount: 1
+      direction: egress
+      destination: orders
+      delayMs: 150

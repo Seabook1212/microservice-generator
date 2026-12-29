@@ -1,0 +1,16 @@
+apiVersion: bench/v1alpha1
+name: order-review
+defaults: {language: python-fastapi, replicas: 1, timeoutMs: 2000}
+topology:
+  kind: star
+  serviceCount: 5
+  preset: order-review
+  execution: sequential
+  checks:
+    - {id: quantity, field: quantity, rule: between, min: 1, max: 10}
+    - {id: price, field: unitCents, rule: between, min: 1, max: 50000}
+    - {id: shipping, field: region, rule: oneOf, values: [CN, TH]}
+    - {id: payment, field: method, rule: oneOf, values: [card, transfer]}
+gateway:
+  routes:
+    - {method: POST, path: /api/orders/review, target: review.evaluate}

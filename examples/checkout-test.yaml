@@ -1,0 +1,42 @@
+application: checkout-demo
+cases:
+  - name: create-cold
+    prepare: [resetFixtures, clearAppCache]
+    request:
+      method: POST
+      path: /api/orders
+      body: {id: A01, sku: P01, quantity: 2}
+    expect:
+      status: 201
+      body: {id: A01, sku: P01, quantity: 2, unitCents: 2500}
+      calls: [orders.create->catalog.lookup, orders.create->inventory.check]
+      operations: [catalog.redis.miss, catalog.products.select, catalog.redis.set, inventory.stock.select, orders.orders.insert]
+      persisted: {table: orders, key: A01, quantity: 2, unitCents: 2500}
+  - name: read-back
+    after: create-cold
+    request: {method: GET, path: /api/orders/A01}
+    expect:
+      status: 200
+      body: {id: A01, sku: P01, quantity: 2, unitCents: 2500}
+      calls: []
+      operations: [orders.orders.select]
+  - name: product-warm
+    after: create-cold
+    request: {method: GET, path: /api/products/P01}
+    expect:
+      status: 200
+      body: {sku: P01, unitCents: 2500}
+      calls: []
+      operations: [catalog.redis.hit]
+  - name: stock-rejected
+    prepare: [resetFixtures, clearAppCache]
+    request:
+      method: POST
+      path: /api/orders
+      body: {id: A02, sku: P01, quantity: 11}
+    expect:
+      status: 409
+      body: {code: OUT_OF_STOCK}
+      calls: [orders.create->catalog.lookup, orders.create->inventory.check]
+      operations: [catalog.redis.miss, catalog.products.select, catalog.redis.set, inventory.stock.select]
+      absent: {table: orders, key: A02}
