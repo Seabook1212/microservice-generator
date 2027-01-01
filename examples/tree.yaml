@@ -1,0 +1,7 @@
+apiVersion: bench/v1alpha1
+name: review-tree
+topology:
+  kind: tree
+  serviceCount: 5
+  branchingFactor: 2
+  execution: parallel

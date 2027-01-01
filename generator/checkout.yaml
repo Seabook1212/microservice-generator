@@ -1,0 +1,84 @@
+apiVersion: bench/v1alpha1
+name: checkout-demo
+defaults:
+  language: python-fastapi
+  replicas: 1
+  timeoutMs: 2000
+
+components:
+  data: {kind: postgres}
+  cache: {kind: redis}
+
+gateway:
+  routes:
+    - {method: POST, path: /api/orders, target: orders.create, successStatus: 201}
+    - {method: GET, path: "/api/orders/{id}", target: orders.get}
+    - {method: GET, path: "/api/products/{sku}", target: catalog.lookup}
+
+services:
+  orders:
+    operations:
+      create:
+        input: {id: string, sku: string, quantity: int}
+        constraints: {id: {minLength: 1}, sku: {minLength: 1}, quantity: {min: 1}}
+        steps:
+          - parallel:
+              - call: catalog.lookup
+                args: {sku: input.sku}
+                as: product
+              - call: inventory.check
+                args: {sku: input.sku, quantity: input.quantity}
+                as: stock
+          - require: stock.available
+            error: OUT_OF_STOCK
+            status: 409
+          - insert: data.orders
+            values: {id: input.id, sku: input.sku, quantity: input.quantity, unitCents: product.unitCents}
+            as: order
+        result: {id: order.id, sku: order.sku, quantity: order.quantity, unitCents: order.unitCents}
+      get:
+        input: {id: string}
+        steps:
+          - selectOne: data.orders
+            key: input.id
+            as: order
+        result: {id: order.id, sku: order.sku, quantity: order.quantity, unitCents: order.unitCents}
+  catalog:
+    operations:
+      lookup:
+        input: {sku: string}
+        steps:
+          - cachedSelect: data.products
+            cache: cache
+            key: input.sku
+            ttlSeconds: 60
+            as: product
+        result: {sku: product.sku, unitCents: product.unitCents}
+  inventory:
+    operations:
+      check:
+        input: {sku: string, quantity: int}
+        steps:
+          - selectOne: data.stock
+            key: input.sku
+            as: row
+        result: {available: {gte: [row.units, input.quantity]}}
+
+tables:
+  orders:
+    component: data
+    owner: orders
+    primaryKey: id
+    fields: {id: string, sku: string, quantity: int, unitCents: int}
+  products:
+    component: data
+    owner: catalog
+    primaryKey: sku
+    fields: {sku: string, unitCents: int}
+    seedRows: [{sku: P01, unitCents: 2500}]
+  stock:
+    component: data
+    owner: inventory
+    primaryKey: sku
+    fields: {sku: string, units: int}
+    seedRows: [{sku: P01, units: 10}]

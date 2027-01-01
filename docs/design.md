@@ -1,6 +1,38 @@
 # Configurable Benchmark Generator for Executable Microservice Applications
 
-**Design proposal** — This document defines the proposed configuration format, generated artifacts, runtime behavior, and acceptance criteria. The repository currently contains design documents and examples. The first release will support HTTP API interactions through a dedicated gateway. A web frontend and browser tests are planned for a later release.
+**Research design** — This document defines the target architecture, configuration, runtime behavior and acceptance criteria. See the [0.1.0 implementation guide](implementation.md) for the executable subset and [quick start](../README.md#run-the-checkout-benchmark) for a local deployment. The current application exposes HTTP APIs through Envoy Proxy. Browser interaction is planned for a later release.
+
+## Documentation map
+
+The first release targets deterministic, LLM-independent generation of Python and FastAPI applications. In topology mode the planner fixes the requested graph, then combines core business operations, supporting roles, and optional synthetic work subject to data and workflow constraints. All possible HTTP destinations are fixed during generation. At runtime a business rule can select among those destinations.
+
+| Architecture chapter | Design question |
+| --- | --- |
+| [01 · Generator architecture](architecture/01-generator-architecture.md) | What belongs to the generator, the application, and the experiment framework? |
+| [02 · Business model library](architecture/02-business-model-library.md) | Which domain definitions can be reused across services? |
+| [03 · Topology generator](architecture/03-topology-generator.md) | How are six graph families constructed and checked, including a 300-service example? |
+| [04 · Service and API planner](architecture/04-service-api-planner.md) | How are operations, data partitions, and calls assigned in the 30-service example? |
+| [05 · Data generation](architecture/05-data-generation.md) | How do seed rows and request fixtures stay consistent? |
+| [06 · Middleware planner](architecture/06-middleware-planner.md) | Which services access each PostgreSQL or Redis instance? |
+| [07 · Resource planner](architecture/07-resource-planner.md) | How are memory, CPU, replica, and connection budgets estimated? |
+| [08 · Telemetry](architecture/08-telemetry.md) | How do traces, logs, metrics, and fault evidence relate? |
+| [09 · Application model](architecture/09-application-model.md) | What intermediate representation is frozen for replay? |
+| [10 · Code generation](architecture/10-code-generation.md) | How do renderers create independent, editable services? |
+| [11 · Test generation](architecture/11-test-generation.md) | How are coverage cases distinguished from performance traffic? |
+| [12 · Kubernetes deployment](architecture/12-kubernetes-deployment.md) | What does the framework deploy and verify? |
+
+The [application specification](specification/application-specification.md) and [business model specification](specification/business-model-specification.md) define the proposed input formats. The research notes cover [experimental design](research/experimental-design.md), [evaluation metrics](research/evaluation-metrics.md), and [related work](research/related-work.md).
+
+### Reference cases
+
+| Case | Purpose | Expected properties |
+| --- | --- | --- |
+| [Explicit checkout](../examples/checkout.yaml) | Smallest integration target | 3 services, 2 service edges, 3 public routes |
+| [Chain](../examples/chain.yaml) and [star](../examples/star.yaml) | Compare the same review rules under different graphs | 5 services, 4 calls, depths of 4 and 1 |
+| [Regional checkout](../examples/regional-checkout.yaml) | Vary the placement of 16 warehouses | 14, 22, or 30 services with 4 calls per successful order |
+| [Large graph construction](architecture/03-topology-generator.md#a-reproducible-300-service-construction) | Demonstrate bounded paths across many services | 300 services, 600 edges, 5 services per request in the DAG case |
+
+The counts are structural expectations. Each case has a separate purpose and scope. In particular, the minimal checkout below omits the regional delivery fee and uses a smaller product fixture.
 
 ## 1. Design objectives
 
@@ -47,7 +79,7 @@ flowchart LR
 
 The service call graph contains only edges between application services. The framework records gateway routes and middleware dependencies separately and retains both in the full traces.
 
-## 3. Reference application for the first release
+## 3. Minimal checkout application
 
 The [checkout specification](../examples/checkout.yaml) defines three Python services built with FastAPI, one PostgreSQL instance, and one Redis instance. The `orders`, `catalog`, and `inventory` services each own a table and have separate access privileges.
 
@@ -266,6 +298,7 @@ This experiment examines how latency propagates along the inventory request path
 | Milestone | Completion criteria |
 | --- | --- |
 | M1 — Executable checkout application | Use the generator API to produce three FastAPI services, a gateway, a database, a cache, Kubernetes manifests, telemetry instrumentation, and API tests. Deploy in a clean environment and pass all four handwritten cases and the generated tests. |
-| M2 — Configurable topology | Generate chain and star applications using the same order review rules. Compare three and five services in each topology. Verify business outcomes, observed edges, and call counts. |
-| M3 — Benchmark integration | Automate paired control and fault injection runs under the same workload. Export metrics, logs, and traces that can be aligned in time, together with separate ground-truth labels. |
-| Future extensions | Add message brokers, asynchronous publishing and consumption, more implementation languages, and additional topologies. Asynchronous workflows require message correlation IDs, assertions about final state, and bounded waits. Plan the frontend and browser tests separately. |
+| M2 — Topology generation | Implement chain, star, tree, layered DAG, random DAG, and custom graphs. Test constraints and incompatible inputs for each. Compare the same review rules with three and five services. |
+| M3 — Hybrid planning | Generate the regional checkout variants with 14, 22, and 30 services. Verify the fixed dataset, business responses, call counts, and actual coverage. |
+| M4 — Benchmark integration | Run paired control and fault injection experiments. Export aligned telemetry and separate ground-truth labels. Report feasibility and measured results for larger applications up to the 300-service target. |
+| Future extensions | Additional languages and gateways, asynchronous messaging, experiment matrix management, and browser workflows. Message-based workflows require correlation IDs, delivery policies, and bounded completion checks. |

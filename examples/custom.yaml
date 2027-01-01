@@ -1,0 +1,12 @@
+apiVersion: bench/v1alpha1
+name: review-custom
+topology:
+  kind: custom
+  serviceCount: 5
+  nodes: [review, price, quantity, shipping, payment]
+  edges:
+    - [review, price]
+    - [review, quantity]
+    - [quantity, shipping]
+    - [price, shipping]
+    - [shipping, payment]

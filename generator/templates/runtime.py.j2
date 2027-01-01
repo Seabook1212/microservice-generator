@@ -1,0 +1,193 @@
+"""HTTP, telemetry and storage support shared by the generated handlers."""
+import asyncio
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+from opentelemetry import propagate, trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import SpanKind, Status, StatusCode
+{% if postgres %}import asyncpg
+{% endif %}{% if redis %}import redis.asyncio as redis
+{% endif %}
+SERVICE = {{ service|py }}
+APPLICATION = {{ app_name|py }}
+BUDGET = {{ timeout }}
+deadline = ContextVar("deadline")
+operation = ContextVar("operation", default="unknown")
+provider = TracerProvider(resource=Resource.create({
+    "service.name": SERVICE, "service.namespace": APPLICATION,
+    "k8s.pod.uid": os.getenv("POD_UID", ""), "k8s.pod.name": os.getenv("POD_NAME", ""),
+    "k8s.namespace.name": os.getenv("POD_NAMESPACE", APPLICATION)
+}))
+if os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(), schedule_delay_millis=250))
+trace.set_tracer_provider(provider)
+tracer = provider.get_tracer(APPLICATION)
+duration = Histogram("bench_request_seconds", "HTTP duration", ["service","operation","status"])
+events = Counter("bench_events", "Operation events", ["service","event"])
+
+class Failure(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+def event(name, **fields):
+    events.labels(SERVICE, name).inc()
+    print(json.dumps(dict(timestamp=datetime.now(timezone.utc).isoformat(), service=SERVICE,
+                          operation=operation.get(), pod=os.getenv("POD_UID"), event=name,
+                          trace_id=format(trace.get_current_span().get_span_context().trace_id,"032x"),
+                          **fields)), flush=True)
+
+@asynccontextmanager
+async def lifespan(app):
+    async with httpx.AsyncClient(trust_env=False) as client:
+        app.state.client = client
+{% if postgres %}        app.state.db = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=0, max_size=3)
+{% endif %}{% if redis %}        app.state.cache = redis.from_url(os.environ["REDIS_URL"])
+{% endif %}        try:
+            yield
+        finally:
+{% if postgres %}            await app.state.db.close()
+{% endif %}{% if redis %}            await app.state.cache.aclose()
+{% endif %}            provider.shutdown()
+
+app = FastAPI(title=SERVICE, lifespan=lifespan, docs_url=None, redoc_url=None)
+
+@app.get("/health", include_in_schema=False)
+async def health():
+    return {"status":"ok"}
+
+@app.get("/ready", include_in_schema=False)
+async def ready():
+{% if postgres %}    await app.state.db.fetchval("SELECT 1")
+{% endif %}{% if redis %}    await app.state.cache.ping()
+{% endif %}    return {"ready":True}
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+@app.exception_handler(Failure)
+async def failed(request: Request, error: Failure):
+    event(error.code, status=error.status)
+    return JSONResponse({"code":error.code}, status_code=error.status)
+
+@app.middleware("http")
+async def observe(request, next_handler):
+    if request.url.path in ("/health", "/ready", "/metrics"):
+        return await next_handler(request)
+    started = time.monotonic()
+    with tracer.start_as_current_span(SERVICE, context=propagate.extract(request.headers),
+                                     kind=SpanKind.SERVER) as span:
+        try:
+            ms = min(BUDGET, max(1, int(request.headers.get("x-bench-budget-ms", BUDGET))))
+        except ValueError:
+            ms = BUDGET
+        deadline.set(started + ms / 1000)
+        try:
+            response = await next_handler(request)
+        except Exception as exc:
+            span.record_exception(exc)
+            event("UNHANDLED_EXCEPTION", error=type(exc).__name__)
+            response = JSONResponse({"code":"INTERNAL_ERROR"}, status_code=500)
+        route = request.scope.get("route")
+        op = getattr(route, "name", "unknown")
+        span.update_name(op)
+        span.set_attribute("http.response.status_code", response.status_code)
+        if response.status_code >= 500:
+            span.set_status(Status(StatusCode.ERROR))
+        response.headers["x-bench-trace-id"] = format(span.get_span_context().trace_id, "032x")
+        elapsed = time.monotonic() - started
+        duration.labels(SERVICE, op, str(response.status_code)).observe(elapsed)
+        operation.set(op)
+        event("REQUEST_COMPLETED", status=response.status_code, duration_ms=round(elapsed*1000,2))
+        return response
+
+async def run(key, handler, payload):
+    operation.set(key)
+    span = trace.get_current_span()
+    span.set_attribute("bench.operation", key)
+    try:
+        async with asyncio.timeout_at(deadline.get()):
+            return await handler(payload)
+    except TimeoutError:
+        raise Failure(504, "DEADLINE_EXCEEDED")
+
+async def join(*calls):
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    for item in results:
+        if isinstance(item, BaseException):
+            raise item
+    return results
+
+async def call(target, payload):
+    service, op = target.split(".")
+    base = os.getenv("PEER_"+service.upper().replace("-", "_"), f"http://{service}:8000")
+    with tracer.start_as_current_span("call "+target, kind=SpanKind.CLIENT,
+                                     attributes={"bench.target":target}) as span:
+        headers = {"x-bench-budget-ms": str(max(1,int((deadline.get()-time.monotonic())*1000)))}
+        propagate.inject(headers)
+        try:
+            response = await app.state.client.post(base+"/internal/v1/"+op, json=payload,
+                                                  headers=headers,timeout=None)
+        except httpx.HTTPError:
+            raise Failure(502, "DEPENDENCY_UNAVAILABLE")
+        span.set_attribute("http.response.status_code", response.status_code)
+        if response.status_code >= 400:
+            raise Failure(response.status_code, response.json().get("code","DEPENDENCY_ERROR"))
+        return response.json()
+
+{% if postgres %}
+def quote(identifier):
+    return '"' + identifier.replace('"','""') + '"'
+
+async def query(table, action, sql, values):
+    name = f"{SERVICE}.{table}.{action}"
+    with tracer.start_as_current_span(name, kind=SpanKind.CLIENT,
+                                     attributes={"db.system.name":"postgresql"}) as span:
+        span.set_attribute("db.operation.name", action)
+        try:
+            row = await app.state.db.fetchrow(sql, *values)
+        except asyncpg.UniqueViolationError:
+            raise Failure(409,"DUPLICATE_KEY")
+        if row is None:
+            raise Failure(404,"NOT_FOUND")
+        event(name)
+        return dict(row)
+
+async def insert(table, values):
+    fields = ", ".join(map(quote,values))
+    params = ", ".join("$"+str(i) for i in range(1,len(values)+1))
+    sql = f"INSERT INTO {quote(table)} ({fields}) VALUES ({params}) RETURNING *"
+    return await query(table,"insert",sql,values.values())
+
+async def lookup(table, keys, ttl=0):
+{% if redis %}    if ttl:
+        cache_key = APPLICATION+":"+table+":"+str(next(iter(keys.values())))
+        with tracer.start_as_current_span("redis.get",kind=SpanKind.CLIENT) as span:
+            value = await app.state.cache.get(cache_key)
+            name = SERVICE+".redis."+("hit" if value else "miss")
+            span.update_name(name)
+            event(name)
+        if value:
+            return json.loads(value)
+{% endif %}    where = " AND ".join(f"{quote(k)} = "+"$"+str(i) for i,k in enumerate(keys,1))
+    row = await query(table,"select",f"SELECT * FROM {quote(table)} WHERE {where}",keys.values())
+{% if redis %}    if ttl:
+        with tracer.start_as_current_span(SERVICE+".redis.set",kind=SpanKind.CLIENT):
+            await app.state.cache.set(cache_key,json.dumps(row),ex=ttl)
+            event(SERVICE+".redis.set")
+{% endif %}    return row
+{% endif %}

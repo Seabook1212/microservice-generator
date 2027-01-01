@@ -1,0 +1,14 @@
+apiVersion: bench/v1alpha1
+name: layered-300
+seed: 42
+topology:
+  kind: layered-dag
+  preset: partition-review
+  serviceCount: 300
+  edgeCount: 600
+  layerWidths: [1, 5, 25, 100, 169]
+  maxFanOut: 5
+  maxFanIn: 3
+  maxDepth: 4
+  maxServicesPerRequest: 5
+  maxCallsPerRequest: 4

@@ -1,0 +1,12 @@
+apiVersion: bench/v1alpha1
+name: random-review
+seed: 42
+topology:
+  kind: random-dag
+  preset: partition-review
+  serviceCount: 30
+  edgeCount: 45
+  maxDepth: 6
+  maxFanOut: 5
+  maxFanIn: 4
+  maxServicesPerRequest: 7

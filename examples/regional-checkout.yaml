@@ -1,0 +1,41 @@
+# Executable reference input. See docs/architecture/04-service-api-planner.md.
+apiVersion: bench/v1alpha1
+name: regional-checkout-30
+seed: 42
+defaults: {language: python-fastapi, replicas: 1, timeoutMs: 2000}
+
+topology:
+  kind: tree
+  preset: regional-checkout
+  serviceCount: 30
+  edgeCount: 29
+  entryServiceCount: 1
+  maxDepth: 3
+  maxFanOut: 5
+  maxFanIn: 1
+  execution: sequential
+  maxServicesPerRequest: 5
+  maxCallsPerRequest: 4
+
+business:
+  domain: ecommerce
+  regions: 4
+  zonesPerRegion: 2
+  warehousesPerZone: 2
+  partitions: {region: 4, zone: 8, warehouse: 16}
+
+components:
+  data: {kind: postgres, mode: shared}
+  cache: {kind: redis, mode: shared}
+
+dataset:
+  seed: 42
+  entities: {Customer: 1000, Product: 5000, Order: 2000}
+
+gateway:
+  type: envoy
+  routes:
+    - {method: POST, path: /api/orders, target: checkout.createOrder, successStatus: 201}
+    - {method: POST, path: /api/orders/quote, target: checkout.quoteOrder}
+    - {method: GET, path: "/api/orders/{id}", target: checkout.getOrder}
+    - {method: GET, path: "/api/products/{id}", target: catalog.getProduct}

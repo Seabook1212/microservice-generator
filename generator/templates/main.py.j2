@@ -1,0 +1,28 @@
+"""Editable business handlers for {{ service }}."""
+from fastapi import Path
+from pydantic import BaseModel, Field, ConfigDict
+from runtime import app, run, call, join, Failure{% if postgres %}, insert, lookup{% endif %}
+
+{% for op in handlers %}
+class Input{{ loop.index }}(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+{% for name,kind in op.input.items() %}    {{ name }}: {{ types[kind] }} = Field(**{{ op.fields[name]|py }})
+{% endfor %}
+
+class Output{{ loop.index }}(BaseModel):
+{% for name,kind in op.result.items() %}    {{ name }}: {{ types[kind] }}
+{% endfor %}
+
+async def handle_{{ op.key.split(".")[1] }}(data):
+{% for line in op.body %}    {{ line }}
+{% endfor %}
+{% set idx=loop.index %}
+{% for route in op.routes %}
+@app.{{ route.method|lower }}({{ route.path|py }}, status_code={{ route.successStatus }}, name={{ op.key|py }}, response_model=Output{{ idx }})
+{% if route.method == 'GET' %}async def get_{{ idx }}_{{ loop.index }}({% for name,kind in op.input.items() %}arg_{{ name }}: {{ types[kind] }} = Path(alias={{ name|py }}, **{{ op.fields[name]|py }}), {% endfor %}):
+    return await run({{ op.key|py }}, handle_{{ op.key.split(".")[1] }}, { {% for name in op.input %}{{ name|py }}: arg_{{ name }}, {% endfor %} })
+{% else %}async def post_{{ idx }}_{{ loop.index }}(body: Input{{ idx }}):
+    return await run({{ op.key|py }}, handle_{{ op.key.split(".")[1] }}, body.model_dump())
+{% endif %}
+{% endfor %}
+{% endfor %}
